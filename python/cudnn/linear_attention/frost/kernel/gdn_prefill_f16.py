@@ -1792,7 +1792,8 @@ def compute0_warp_group_gmem(
                         prefix_start = sGatePrefix[prefix_index, block_slot] if block_chunk >= 1 else cutlass.Float32(0.0)
                         slot_shift = cutlass.Int32(cfg.expand_num - 1) - cutlass.Int32(cfg.b_t) * block_chunk
                         token_slot = [cutlass.Int32(cfg.expand_num) * row_lo + slot_shift, cutlass.Int32(cfg.expand_num) * row_hi + slot_shift]
-                        token_cumsum = [sCumsumToken[row_lo, block_slot] - prefix_start, sCumsumToken[row_hi, block_slot] - prefix_start]
+                        raw_token_cumsum = [sCumsumToken[row_lo, block_slot], sCumsumToken[row_hi, block_slot]]
+                        token_cumsum = [raw_token_cumsum[0] - prefix_start, raw_token_cumsum[1] - prefix_start]
                         for k in cutlass.range_constexpr(num_vals):
                             hi_row = ((k // 2) % 2) == 1
                             row_idx = 1 if hi_row else 0
@@ -1802,7 +1803,7 @@ def compute0_warp_group_gmem(
                                 cute.math.exp2(token_cumsum[row_idx] - a_cumsumlog_cols[col], fastmath=True) if chunk_col <= token_slot[row_idx] else mask_zero
                             )
                         if block_chunk == cutlass.Int32(cfg.expand_num - 1) or a_chunk_idx == write_end - 1:
-                            bars.mb_gate_cumsum_done[block_slot].arrive()
+                            consume_then_arrive(bars.mb_gate_cumsum_done[block_slot], (*raw_token_cumsum, prefix_start), rz)
 
                     # ---- A epilogue: A[i,j] = W qk[i,j] * T[i,j] * scale -------------
                     acc_idx = cg0_acc_ready.idx
@@ -2130,11 +2131,14 @@ def cg0_pair(
         prefix_index = block_chunk - cutlass.Int32(1) if block_chunk >= 1 else cutlass.Int32(0)
         prefix_start = sGatePrefix[prefix_index, block_slot] if block_chunk >= 1 else cutlass.Float32(0.0)
         slot_shift = cutlass.Int32(cfg.expand_num - 1) - cutlass.Int32(cfg.b_t) * block_chunk
+        raw_token_cumsum = []
         token_cumsum = []
         token_slot = []
         for token_row in (row_u0_lo, row_u0_hi, row_u1_lo, row_u1_hi):
+            raw_val = sCumsumToken[token_row, block_slot]
+            raw_token_cumsum.append(raw_val)
             token_slot.append(cutlass.Int32(cfg.expand_num) * token_row + slot_shift)
-            token_cumsum.append(sCumsumToken[token_row, block_slot] - prefix_start)
+            token_cumsum.append(raw_val - prefix_start)
         for u in cutlass.range_constexpr(2):
             for k in cutlass.range_constexpr(num_vals):
                 hi_row = ((k // 2) % 2) == 1
@@ -2147,7 +2151,11 @@ def cg0_pair(
         for member in cutlass.range_constexpr(2 if have_m1 else 1):
             member_chunk = compute_start + pair_i * 2 + member
             if member_chunk % cutlass.Int32(cfg.expand_num) == cutlass.Int32(cfg.expand_num - 1) or member_chunk == write_end - 1:
-                bars.mb_gate_cumsum_done[(member_chunk // cutlass.Int32(cfg.expand_num)) % cutlass.Int32(cfg.smem_gate_stages)].arrive()
+                consume_then_arrive(
+                    bars.mb_gate_cumsum_done[(member_chunk // cutlass.Int32(cfg.expand_num)) % cutlass.Int32(cfg.smem_gate_stages)],
+                    (*raw_token_cumsum, prefix_start),
+                    rz,
+                )
     if cutlass.const_expr(cfg.output_first):
         consume_then_arrive(bars.mb_gate_done[gate0_idx], (a_cumsumlog_rows, a_cumsumlog_cols), rz)
     else:
